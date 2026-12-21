@@ -3,8 +3,13 @@
 Design goals:
   * Auditable: a single file with only one third-party dependency (`mcp`),
     readable end-to-end in one sitting.
-  * Forward-compatible: any new agy CLI flag is reachable via `extra_args`
-    without server changes; the binary itself can be swapped via $AGY_CMD.
+  * Written for the calling model: the tool offers the parameters a model decides call by
+    call, described in its terms. Whoever starts the server decides the rest, on the
+    server's command line, and chooses what the tool offers with
+    $ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS.
+  * Forward-compatible: any new agy CLI flag is reachable from the server's command line
+    (or per call via `extra_args`, when it is offered) without server changes; the binary
+    itself can be swapped via $AGY_CMD.
   * Safe: subprocess uses argv-list form (no shell), explicit cwd, hard timeout,
     explicit env merge. Each invocation logs the exact argv to stderr.
 """
@@ -42,20 +47,41 @@ DEFAULT_TIMEOUT = int(os.environ.get("ANTIGRAVITY_CLI_MCP_SLIM_TIMEOUT", "660"))
 _READ_ONLY_HINT_ENV = "ANTIGRAVITY_CLI_MCP_SLIM_READ_ONLY_HINT"
 
 _PKG_NAME = "antigravity-cli-mcp-slim"
+
+# Flags appended to every agy invocation, after the per-call ones. main() fills this from the
+# server's own command line, so one MCP-client entry can pin a model, a reasoning effort or
+# session-only settings for every call it makes:
+#
+#     uvx antigravity-cli-mcp-slim --model <MODEL> --settings '{"permissions": {...}}'
+#
+# agy keeps the last value of a flag given twice (observed on 1.6.1 with --output-format), so
+# coming last, these win over the same flag set per call.
+SERVER_ARGS: list[str] = []
+
+# How much sooner than timeout_seconds agy is told to stop on its own (--print-timeout): a
+# quarter of timeout_seconds, at most this many seconds. agy cut short by its own limit
+# returns what it has; agy killed by the wrapper's returns nothing.
+_PRINT_TIMEOUT_MARGIN = 60
 # The Server is built at the bottom of this file: v2 takes the handlers as constructor
 # arguments, so they must already be defined by the time it is constructed.
+
+
+def _print_timeout(timeout: int) -> str:
+    """agy's own time limit for a run the wrapper kills after `timeout` seconds."""
+    return f"{timeout - min(_PRINT_TIMEOUT_MARGIN, timeout // 4)}s"
 
 
 def _build_argv(
     *,
     query: str,
+    timeout: int,
     add_dir: list[str] | None = None,
     dangerously_skip_permissions: bool = False,
     sandbox: bool = False,
     continue_: bool = False,
     conversation: str | None = None,
-    print_timeout: str | None = None,
     extra_args: list[str] | None = None,
+    server_args: list[str] | None = None,
 ) -> list[str]:
     # The prompt must be the token immediately after --print. agy treats
     # --print as a string flag, so anything placed between --print and the
@@ -67,8 +93,14 @@ def _build_argv(
     # --output-format json (agy >= 1.1.8) is what lets this server tell "agy had
     # nothing to report" from "agy could not do its work" via the envelope's
     # `status`, and hand the caller a `conversation_id` it can pass back as
-    # `conversation`. extra_args is appended last, so a caller can still override it.
+    # `conversation`. extra_args and the server-level flags come later, so they can still
+    # override it.
+    #
+    # --print-timeout always goes in, a little under the wrapper's own timeout: without it
+    # agy waits until the turn completes (its default on 1.5.0 and later), the wrapper kills
+    # it at `timeout`, and whatever agy had written is lost.
     argv: list[str] = [AGY_CMD, "--print", query, "--output-format", "json"]
+    argv += ["--print-timeout", _print_timeout(timeout)]
     for d in add_dir or []:
         argv += ["--add-dir", d]  # repeatable flag: one --add-dir per directory
     if dangerously_skip_permissions:
@@ -79,22 +111,22 @@ def _build_argv(
         argv += ["--conversation", conversation]
     elif continue_:
         argv.append("--continue")
-    if print_timeout:
-        argv += ["--print-timeout", print_timeout]
     if extra_args:
         argv += list(extra_args)
+    argv += SERVER_ARGS if server_args is None else server_args
     return argv
 
 
 async def _run_agy(
     *,
-    cwd: str,
+    cwd: str | None,
     argv: list[str],
     timeout: int,
     env_overrides: dict[str, str] | None = None,
     stdin_text: str | None = None,
 ) -> dict[str, Any]:
-    cwd_path = Path(cwd).expanduser().resolve()
+    # No directory means the server's own working directory, as for any child process.
+    cwd_path = Path(cwd or ".").expanduser().resolve()
     if not cwd_path.is_dir():
         return {
             "ok": False,
@@ -349,103 +381,143 @@ def _format_result(result: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
-_TOOL_PROPS: dict[str, Any] = {
+# Every per-call parameter, as the tool lists it. The descriptions are written for the model
+# that calls the tool: what a parameter means to it, and what happens when it is left out.
+# Which agy flag a parameter becomes is for _build_argv and the README; the caller does not
+# need it, and a client sends this definition with every request to its model.
+_PARAMS: dict[str, dict[str, Any]] = {
     "query": {
         "type": "string",
         "minLength": 1,
-        "description": (
-            "Prompt sent verbatim to agy via --print. "
-            "agy runs its full agentic loop and prints the response to stdout."
-        ),
+        "description": "The task or question for agy.",
     },
     "directory": {
         "type": "string",
-        "description": (
-            "Working directory (agy cwd). Defines the default workspace root agy reads from."
-        ),
+        # _offered_params adds the directory it defaults to.
+        "description": "Directory agy works in.",
     },
     "add_dir": {
         "type": "array",
         "items": {"type": "string"},
-        "description": (
-            "Extra workspace directories. Each entry maps to a separate agy --add-dir flag "
-            "(repeatable, not comma-joined). Use to analyze multiple repositories in one call."
-        ),
-    },
-    "dangerously_skip_permissions": {
-        "type": "boolean",
-        "description": (
-            "Pass --dangerously-skip-permissions: auto-approve ALL tool permission requests "
-            "without prompting, letting agy run commands and edit files unattended. "
-            "Leave false (the default) unless you fully trust the prompt and workspace."
-        ),
-    },
-    "sandbox": {
-        "type": "boolean",
-        "description": "Pass --sandbox: run agy with terminal restrictions enabled.",
-    },
-    "continue": {
-        "type": "boolean",
-        "description": (
-            "Pass --continue: resume the most recent agy conversation. "
-            "Mutually exclusive with `conversation`. Concurrent calls that set this race on "
-            "the same 'most recent' conversation; prefer `conversation` for reliable resumption."
-        ),
+        "description": "More directories to add to agy's workspace, besides the one it works in.",
     },
     "conversation": {
         "type": "string",
         "description": (
-            "Pass --conversation <ID>: resume a specific past conversation by id. "
-            "Mutually exclusive with `continue`."
+            "The conversation_id on the [agy] line of an earlier result, to continue it."
         ),
     },
-    "print_timeout": {
-        "type": "string",
+    "continue": {
+        "type": "boolean",
         "description": (
-            "Pass --print-timeout: agy's own wait timeout as a Go duration ('5m0s', '300s'). "
-            "Keep it shorter than timeout_seconds so agy can exit cleanly before the "
-            "wrapper kills it."
+            "Continue agy's most recent conversation, whichever call started it. "
+            "Prefer `conversation`."
         ),
+    },
+    "sandbox": {
+        "type": "boolean",
+        "description": "Run agy's terminal commands with restrictions.",
+    },
+    "dangerously_skip_permissions": {
+        "type": "boolean",
+        "description": "Let agy edit files and run commands without asking for permission.",
     },
     "extra_args": {
         "type": "array",
         "items": {"type": "string"},
-        "description": (
-            "Raw CLI flags appended verbatim (one token per element). "
-            "Use to reach new or uncommon agy flags (e.g. --log-file) without updating this server."
-        ),
+        "description": "More agy command-line arguments, one per element.",
     },
     "env": {
         "type": "object",
         "additionalProperties": {"type": "string"},
-        "description": "Extra environment variables for the agy subprocess.",
+        "description": "More environment variables for agy.",
     },
     "timeout_seconds": {
         "type": "integer",
         "minimum": 30,
         "maximum": 3600,
-        "description": "Hard wall-clock timeout for the agy subprocess in seconds (default 660).",
+        "description": (
+            f"Stop agy after this many seconds (default {DEFAULT_TIMEOUT}). agy is told to "
+            "stop a little earlier, so a cut-short run still returns what it has."
+        ),
     },
 }
 
+_REQUIRED = ("query",)
 
-_TOOL = Tool(
-    name="consult_agy",
-    description=(
-        "Run a single agy (Antigravity CLI) invocation in non-interactive print mode. "
-        "agy is an agentic coding assistant that autonomously reads files and works inside "
-        "`directory` (plus any `add_dir`). Forward-compatible: unknown CLI flags can be "
-        "passed via `extra_args`. The agy binary path is configurable via $AGY_CMD."
-    ),
-    inputSchema={
-        "type": "object",
-        "properties": _TOOL_PROPS,
-        "required": ["query", "directory"],
-    },
+_DESCRIPTION = (
+    "Hand a task to agy (the Antigravity CLI), Google's coding agent, and get back its answer. "
+    "agy works on its own in a directory: it reads files and, as its permission settings "
+    "allow, edits files and runs commands. It does not see this conversation, so put what it "
+    "needs in the query. The answer ends with an [agy] line whose conversation_id continues "
+    "the conversation."
 )
 
+_PARAMS_ENV = "ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS"
+
+# The optional parameters the tool offers when $ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS is
+# unset: what the calling model decides call by call. The others decide what agy may do and
+# how it runs (`dangerously_skip_permissions`, and `env` and `extra_args`, which can undo any
+# other setting), or race other calls (`continue`), and that is for whoever starts the
+# server: a model that is offered such a parameter uses it.
+_DEFAULT_PARAMS = ("directory", "add_dir", "conversation", "timeout_seconds")
+
+# Parameters earlier releases took, with what the caller should pass instead.
+_REMOVED = {
+    "print_timeout": (
+        "pass `timeout_seconds`; the server sets agy's own time limit a little under it"
+    ),
+}
+
+
+def _enabled_params() -> frozenset[str]:
+    """The optional parameters $ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS turns on, else the default.
+
+    The value is a comma-separated list of parameter names, and replaces _DEFAULT_PARAMS
+    rather than adding to it, so what it says is what the tool offers. Spaces around a name
+    are ignored, and an unset or empty value means the default; to offer only `query`, name
+    it. A name the tool does not take raises, so a typo does not silently hide a parameter.
+    _amain() calls this before serving, so the error appears at startup rather than on the
+    first tool listing.
+    """
+    names = [n.strip() for n in os.environ.get(_PARAMS_ENV, "").split(",") if n.strip()]
+    if not names:
+        return frozenset(_DEFAULT_PARAMS)
+    unknown = [n for n in names if n not in _PARAMS]
+    if unknown:
+        raise ValueError(
+            f"${_PARAMS_ENV} names parameters the tool does not take: {', '.join(unknown)} "
+            f"(the parameters are {', '.join(_PARAMS)})"
+        )
+    return frozenset(names)
+
+
+def _offered_params() -> dict[str, dict[str, Any]]:
+    """The parameters `consult_agy` lists and accepts: `query`, and the enabled ones."""
+    enabled = _enabled_params()
+    offered = {name: spec for name, spec in _PARAMS.items() if name in _REQUIRED or name in enabled}
+    if "directory" in offered:
+        # The caller cannot see where the server runs, so "the server's working directory"
+        # would tell it nothing.
+        description = f"{offered['directory']['description']} Defaults to {os.getcwd()}."
+        offered["directory"] = {**offered["directory"], "description": description}
+    return offered
+
+
+def _tool() -> Tool:
+    return Tool(
+        name="consult_agy",
+        description=_DESCRIPTION,
+        inputSchema={
+            "type": "object",
+            "properties": _offered_params(),
+            "required": list(_REQUIRED),
+        },
+    )
+
+
 _BOOL_FIELDS = ("dangerously_skip_permissions", "sandbox", "continue")
-_STR_FIELDS = ("query", "directory", "conversation", "print_timeout")
+_STR_FIELDS = ("query", "directory", "conversation")
 _STR_ARRAY_FIELDS = ("add_dir", "extra_args")
 
 
@@ -453,16 +525,25 @@ def _validate_args(args: dict[str, Any]) -> str | None:
     """Return the first schema violation, or None when the arguments are usable.
 
     v1 ran jsonschema against `inputSchema` before the handler saw the arguments. v2's
-    low-level Server advertises the schema and never applies it, so this walks the same
-    eleven properties by hand. Checking only that the required keys are present is not
-    enough: every value here reaches argv.
+    low-level Server advertises the schema and never applies it, so this walks the
+    properties by hand. Checking only that the required keys are present is not enough:
+    every value here reaches argv. A parameter the tool takes but does not offer on this
+    server is refused with the reason, so the caller does not take the call for one that ran
+    with the value it passed.
     """
-    for key in ("query", "directory"):
-        # `is None`, not `not in`: an explicit null passes the presence check but then
-        # reaches Path(None) in _run_agy, where it surfaces as a TypeError the caller
-        # cannot act on instead of as the schema violation it is.
-        if args.get(key) is None:
-            return f"`{key}` is required"
+    offered = _offered_params()
+    for key in args:
+        if key in offered:
+            continue
+        if key in _PARAMS:
+            return f"`{key}` is not offered by this server (${_PARAMS_ENV} can enable it)"
+        if key in _REMOVED:
+            return f"`{key}` is no longer taken: {_REMOVED[key]}"
+        return f"unknown parameter `{key}`"
+    # `is None`, not `not in`: an explicit null passes the presence check but then reaches
+    # argv as the string "None".
+    if args.get("query") is None:
+        return "`query` is required"
     for key in _STR_FIELDS:
         value = args.get(key)
         if value is not None and not isinstance(value, str):
@@ -518,21 +599,22 @@ async def consult_agy(arguments: dict[str, Any] | None) -> CallToolResult:
     if continue_ and conversation:
         return _error_result("`continue` and `conversation` are mutually exclusive; pass only one")
 
+    timeout = int(args.get("timeout_seconds") or DEFAULT_TIMEOUT)
     argv = _build_argv(
         query=args["query"],
+        timeout=timeout,
         add_dir=args.get("add_dir"),
         dangerously_skip_permissions=bool(args.get("dangerously_skip_permissions", False)),
         sandbox=bool(args.get("sandbox", False)),
         continue_=continue_,
         conversation=conversation,
-        print_timeout=args.get("print_timeout"),
         extra_args=args.get("extra_args"),
     )
 
     result = await _run_agy(
-        cwd=args["directory"],
+        cwd=args.get("directory"),
         argv=argv,
-        timeout=int(args.get("timeout_seconds") or DEFAULT_TIMEOUT),
+        timeout=timeout,
         env_overrides=args.get("env"),
     )
     # v1 reported an agy failure as a successful tool call whose text merely started with
@@ -565,10 +647,10 @@ def _read_only_hint_enabled() -> bool:
 async def on_list_tools(
     ctx: ServerRequestContext, params: PaginatedRequestParams | None
 ) -> ListToolsResult:
-    if not _read_only_hint_enabled():
-        return ListToolsResult(tools=[_TOOL])
-    annotations = ToolAnnotations(read_only_hint=True)
-    return ListToolsResult(tools=[_TOOL.model_copy(update={"annotations": annotations})])
+    tool = _tool()
+    if _read_only_hint_enabled():
+        tool = tool.model_copy(update={"annotations": ToolAnnotations(read_only_hint=True)})
+    return ListToolsResult(tools=[tool])
 
 
 async def on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
@@ -603,13 +685,36 @@ async def _amain() -> None:
         level=os.environ.get("ANTIGRAVITY_CLI_MCP_SLIM_LOG_LEVEL", "INFO"),
         format="[antigravity-cli-mcp-slim] %(levelname)s %(message)s",
     )
+    if SERVER_ARGS:
+        logger.info("server-level agy flags: %s", SERVER_ARGS)
+    logger.info("consult_agy offers: %s", ", ".join(_offered_params()))
     if _read_only_hint_enabled():
         logger.info("declaring readOnlyHint=true on consult_agy (%s)", _READ_ONLY_HINT_ENV)
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())
 
 
+_USAGE = """\
+usage: antigravity-cli-mcp-slim [AGY_FLAGS...]
+
+Start the MCP server on stdio. Every argument is appended to every agy invocation,
+after the per-call flags (for example: --model <MODEL> --settings '{...}').
+$ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS chooses the parameters the tool offers (see the README).
+"""
+
+
 def main() -> None:
+    global SERVER_ARGS
+    # Everything on the server's own command line is handed to agy, verbatim, on every call.
+    # The two exceptions exist only so that a person who runs the command by hand to see
+    # what it is does not start a stdio server waiting on a terminal.
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print(_USAGE, end="")
+        return
+    if sys.argv[1:] == ["--version"]:
+        print(f"{_PKG_NAME} {_pkg_version(_PKG_NAME)}")
+        return
+    SERVER_ARGS = sys.argv[1:]
     asyncio.run(_amain())
 
 

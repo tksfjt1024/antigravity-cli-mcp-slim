@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0]
+
+The tool definition is rewritten for the model that calls the tool, and the
+parameters that decide what `agy` may do are no longer offered unless the person who
+starts the server enables them. An MCP client sends the definition to its model with
+every request: in the default configuration, `consult_agy` goes from 2,489 to 1,127
+characters of JSON (measured with the server started in `/tmp`; the `directory`
+description now names that directory).
+
+### Changed (breaking)
+- By default `consult_agy` offers only what a calling model decides call by call:
+  `query`, `directory`, `add_dir`, `conversation` and `timeout_seconds`.
+  `dangerously_skip_permissions`, `sandbox`, `continue`, `extra_args` and `env` are
+  no longer listed, and a call that passes one is refused
+  (``input validation: `dangerously_skip_permissions` is not offered by this server
+  ($ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS can enable it)``) instead of run. To keep
+  them, put the flags on the server's command line (new, below), or set
+  `ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS` (below).
+- `print_timeout` is gone. The server now always passes `--print-timeout`, shortened
+  from `timeout_seconds` by a quarter or 60 seconds, whichever is less (660 becomes
+  `600s`). Before, a call without `print_timeout` let `agy` 1.5.0 and later run until
+  the wrapper killed it at `timeout_seconds`, and the answer was lost; now `agy`
+  stops first and returns what it has. A call that still passes `print_timeout` is
+  refused with a message pointing at `timeout_seconds`.
+- Everything on the server's own command line is now appended to every `agy`
+  invocation, after the per-call flags; `agy` keeps the last value of a repeated
+  flag, so these win. Earlier releases ignored the server's command line.
+- `directory` is optional and defaults to the server's working directory.
+- The tool and parameter descriptions say what a parameter means to the caller
+  ("Directory agy works in") rather than which flag it becomes. The tool name, the
+  remaining parameter names and the result text are unchanged. The README keeps the
+  parameter-to-flag table.
+
+### Added
+- `ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS`: a comma-separated list of the optional
+  parameters the tool offers. It replaces the default set, so it can narrow it
+  (`add_dir,conversation,timeout_seconds`) or widen it (add
+  `dangerously_skip_permissions`, say). `query` is always offered. A name the tool does
+  not take makes the server exit at startup. The server logs what the tool offers to
+  stderr at startup.
+- `--help` and `--version` print text instead of starting the server.
+
 ## [0.2.4]
 
 ### Added
@@ -181,7 +223,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--add-dir` invariant) and `tests/test_subprocess_stdin_isolation.py`
   (stdin DEVNULL invariant and a parallel smoke test).
 
-[Unreleased]: https://github.com/tksfjt1024/antigravity-cli-mcp-slim/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/tksfjt1024/antigravity-cli-mcp-slim/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/tksfjt1024/antigravity-cli-mcp-slim/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/tksfjt1024/antigravity-cli-mcp-slim/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/tksfjt1024/antigravity-cli-mcp-slim/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/tksfjt1024/antigravity-cli-mcp-slim/compare/v0.2.1...v0.2.2

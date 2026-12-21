@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-cli-mcp-slim"
-version = "0.2.4"
-description = "A thin, auditable MCP server wrapping the Antigravity CLI (agy). Forward-compatible with future CLI flags via extra_args passthrough."
+version = "0.3.0"
+description = "A thin, auditable MCP server wrapping the Antigravity CLI (agy). Forward-compatible with future CLI flags, which the server passes through from its own command line."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

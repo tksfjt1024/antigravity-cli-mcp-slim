@@ -14,6 +14,7 @@ from antigravity_cli_mcp_slim.server import (
     _agy_trailer,
     _format_result,
     _parse_agy_json,
+    _run_agy,
     _run_failed,
     consult_agy,
     on_call_tool,
@@ -25,7 +26,8 @@ def _text(result):
     return result.content[0].text
 
 
-async def test_continue_and_conversation_are_mutually_exclusive():
+async def test_continue_and_conversation_are_mutually_exclusive(monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS", "directory,continue,conversation")
     result = await consult_agy(
         {"query": "q", "directory": ".", "continue": True, "conversation": "cid"}
     )
@@ -47,18 +49,31 @@ async def test_missing_arguments_key_does_not_raise():
     assert "`query` is required" in _text(result)
 
 
-async def test_missing_required_key_is_reported_not_raised():
-    result = await consult_agy({"query": "q"})
+async def test_null_query_is_rejected_as_a_missing_key():
+    # An explicit null clears a `key in args` presence check but would then reach argv.
+    result = await consult_agy({"query": None})
     assert result.is_error is True
-    assert "`directory` is required" in _text(result)
+    assert "`query` is required" in _text(result)
 
 
-async def test_null_directory_is_rejected_as_a_missing_key():
-    # An explicit null clears a `key in args` presence check but then reaches Path(None)
-    # in _run_agy, where it surfaces as a TypeError the caller cannot act on.
-    result = await consult_agy({"query": "q", "directory": None})
-    assert result.is_error is True
-    assert "`directory` is required" in _text(result)
+async def test_directory_defaults_to_the_server_working_directory(monkeypatch, tmp_path):
+    seen = {}
+
+    async def fake_run(**kwargs):
+        seen.update(kwargs)
+        return {"ok": True, "returncode": 0, "stdout": "", "stderr": "", "argv": []}
+
+    monkeypatch.setattr("antigravity_cli_mcp_slim.server._run_agy", fake_run)
+    await consult_agy({"query": "q"})
+    assert seen["cwd"] is None
+    await consult_agy({"query": "q", "directory": str(tmp_path)})
+    assert seen["cwd"] == str(tmp_path)
+
+
+async def test_no_directory_runs_agy_in_the_server_working_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    result = await _run_agy(cwd=None, argv=["pwd"], timeout=30)
+    assert result["stdout"].strip() == str(tmp_path.resolve())
 
 
 async def test_empty_query_is_rejected():
@@ -67,7 +82,10 @@ async def test_empty_query_is_rejected():
     assert "must not be empty" in _text(result)
 
 
-async def test_string_false_does_not_enable_skip_permissions():
+async def test_string_false_does_not_enable_skip_permissions(monkeypatch):
+    monkeypatch.setenv(
+        "ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS", "directory,dangerously_skip_permissions"
+    )
     # bool("false") is True. v1's jsonschema rejected the string for us; without this
     # check a client typo would auto-approve every tool permission agy asks for.
     result = await consult_agy(
@@ -84,7 +102,8 @@ async def test_string_add_dir_is_rejected():
     assert "must be an array of strings" in _text(result)
 
 
-async def test_string_extra_args_is_rejected():
+async def test_string_extra_args_is_rejected(monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS", "directory,extra_args")
     result = await consult_agy({"query": "q", "directory": ".", "extra_args": "--sandbox"})
     assert result.is_error is True
     assert "must be an array of strings" in _text(result)
@@ -102,7 +121,8 @@ async def test_timeout_true_is_rejected_even_though_bool_is_an_int():
     assert "must be an integer" in _text(result)
 
 
-async def test_env_must_map_strings_to_strings():
+async def test_env_must_map_strings_to_strings(monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS", "directory,env")
     result = await consult_agy({"query": "q", "directory": ".", "env": {"A": 1}})
     assert result.is_error is True
     assert "`env` must be an object" in _text(result)

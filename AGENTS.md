@@ -10,10 +10,11 @@ repository. Claude Code reads it via `CLAUDE.md`, which is a one-line
 A **thin bridge** that exposes the Antigravity CLI (`agy`) to MCP clients
 (Claude Code, Codex MCP, Cursor MCP, and other MCP-speaking tools).
 
-- **Input**: one MCP tool, `consult_agy`
+- **Input**: one MCP tool, `consult_agy`. Which parameters it offers is chosen by
+  whoever starts the server (see "A small tool surface" below).
 - **Output**: an argv-list subprocess invocation of the `agy` CLI in
-  non-interactive print mode (`agy --print <query> ...`). The binary path is
-  configurable via `$AGY_CMD`.
+  non-interactive print mode (`agy --print <query> ...`), followed by the
+  server's own command line. The binary path is configurable via `$AGY_CMD`.
 
 `agy` is an agentic coding assistant: given a workspace it autonomously reads
 files and performs the requested task, printing the response to stdout. History
@@ -53,16 +54,42 @@ choice; **default toward auditability**.
   "agy had nothing to report" from "agy could not do its work", and the
   `conversation_id` a caller needs in order to use the `conversation` parameter the
   tool already advertised.
-- **Faithful CLI mapping**: typed parameters mirror the actual `agy` flag names
-  one-to-one (`add_dir` → `--add-dir`, `dangerously_skip_permissions` →
+- **A small tool surface, written for the calling model**: an MCP client sends the
+  tool definition to its model with every request, and the model uses whatever it
+  is offered. So the definition says what a parameter means to the caller ("Directory agy works in"),
+  not which flag it becomes, and by default the tool offers only what a caller
+  decides call by call (`_DEFAULT_PARAMS`: `directory`, `add_dir`, `conversation`,
+  `timeout_seconds`, plus `query`). The parameters that decide what `agy` may do and
+  how it runs (`dangerously_skip_permissions`, `sandbox`, `extra_args`, `env`), and
+  `continue`, which races other calls for "the most recent conversation", belong to
+  whoever starts the server: on its command line, or offered per call through
+  `$ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS` (`_enabled_params`). Keep a new parameter
+  out of `_DEFAULT_PARAMS` unless a caller decides it per call, and keep each
+  description to what the caller needs; the README holds the flag mapping.
+- **Parameters named after flags**: each parameter that sets a flag is named after
+  it (`add_dir` → `--add-dir`, `dangerously_skip_permissions` →
   `--dangerously-skip-permissions`, `continue` → `--continue`, `conversation` →
-  `--conversation`, `sandbox` → `--sandbox`, `print_timeout` →
-  `--print-timeout`). Do **not** soften or rename flags: the parameter surface
-  should make it obvious which CLI flags an invocation actually sets. The
-  `dangerously_` prefix is kept precisely because the danger should be visible.
-- **Forward-compatible**: unknown / rare flags flow through
-  `extra_args: string[]` verbatim. The server should not need to be re-released
-  every time the upstream `agy` CLI grows a new flag.
+  `--conversation`, `sandbox` → `--sandbox`), so the logged argv reads straight
+  from the call. Do **not** rename one to something friendlier: clients and their
+  hooks are written against these names. The `dangerously_` prefix is kept
+  precisely because the danger should be visible.
+- **Server-level flags**: everything on the server's own command line is appended
+  to every invocation, after the per-call flags (`SERVER_ARGS`). agy keeps the last
+  value of a flag given twice (observed on 1.6.1: `--output-format text ...
+  --output-format json` printed JSON), so a server-level flag wins over the same
+  flag set per call. This is where an operator pins `--model`, `--effort` or
+  session-only `--settings`, and puts what the tool does not offer by default.
+  `extra_args`, when offered, is the exception: if it ends with a flag that takes a
+  value, that flag captures the first server-level token. codex's server avoids the
+  same capture by ending argv with `--json -`; here nothing can follow the
+  server-level flags without becoming the value they protect, so the README says
+  `extra_args` can undo them.
+  `codex-cli-mcp-slim` has the same, placed right after `codex exec`, because codex
+  refuses a repeated single-use flag and its server hides the parameter instead.
+- **Forward-compatible**: unknown / rare flags go on the server's command line, or
+  flow through `extra_args: string[]` verbatim when the operator offers it. The
+  server should not need to be re-released every time the upstream `agy` CLI grows
+  a new flag.
 - **Transparent**: every subprocess invocation logs its full argv to stderr
   (`logger.info("exec %s ...")`).
 - **No shell**: always use `asyncio.create_subprocess_exec` with an argv list.
@@ -162,6 +189,29 @@ than dropping it; on a non-zero exit it stays in the raw stdout dump. The 0.2.1 
 `_run_failed` that lets a non-empty `response` override a lingering `error` (a recovered
 mid-run tool error agy leaves behind) applies only when `finished_reason` is absent.
 
+### Unknown parameters are refused, not ignored
+
+`_validate_args` rejects any key the tool does not offer (`_offered_params`), and
+says why: the parameter is not enabled (naming `$ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS`),
+it was removed (`print_timeout`, with what to pass instead), or the tool does not take
+it at all. A call that ran without a value it passed would look like one that used it.
+The listing and the check both read `_offered_params`, so what the tool lists is
+exactly what it accepts. `$ANTIGRAVITY_CLI_MCP_SLIM_PARAMETERS` is a variable and not a
+server flag because everything on the server's command line goes to `agy`. Regression
+tests: `tests/test_offered_parameters.py`.
+
+### `--print-timeout` always goes in, a little under `timeout_seconds`
+
+Starting in agy 1.5.0, `--print-timeout` defaults to `0s`, which waits until the turn
+completes. A run that outlasts `timeout_seconds` is then killed by the wrapper, and
+everything agy had written is lost. `_build_argv` therefore always passes
+`--print-timeout`, shortened from `timeout_seconds` by a quarter or 60 seconds,
+whichever is less (`_print_timeout`), so agy stops on its own first and returns what it
+has (see the next section for how such a run is reported). The caller sets one time
+limit, `timeout_seconds`; earlier releases also took `print_timeout`, and left the two
+for the caller to keep in order. A server-level `--print-timeout` comes later in argv
+and overrides the derived one.
+
 ### `readOnlyHint` is opt-in
 
 `$ANTIGRAVITY_CLI_MCP_SLIM_READ_ONLY_HINT` (`_read_only_hint_enabled`) makes
@@ -186,7 +236,8 @@ tests: `tests/test_read_only_hint.py`, including ones that start the server over
 prompt as its value. If a flag is placed between `--print` and the prompt, that
 flag is swallowed as the prompt text. `_build_argv` therefore always emits
 `[AGY_CMD, "--print", query, ...]` with `query` first and every other flag
-after it. The regression test is in `tests/test_basic.py`.
+after it, the server-level ones included. The regression test is in
+`tests/test_basic.py`.
 
 ### `--add-dir` is repeatable, not comma-joined
 
